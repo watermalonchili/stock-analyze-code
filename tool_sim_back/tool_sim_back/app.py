@@ -11,7 +11,7 @@ from config import Config
 from json_config import move_images_to_new_folder, read_json_data, write_json_data
 from utils import calculate_ma, get_stock_data
 from datetime import timedelta
-from functools import lru_cache
+from functools import lru_cache, wraps
 import os
 # 首先添加必要的导入
 import pandas as pd
@@ -659,7 +659,52 @@ def _dtw_diagonals(n, m):
 
 
 
+def _log_realtime_resources(completed, total, started):
+    details = [f"PID={os.getpid()}", f"耗时={time.time() - started:.1f}s"]
+    try:
+        import psutil
+        process = psutil.Process()
+        details.extend([
+            f"进程内存={process.memory_info().rss / 1024**3:.2f}GB",
+            f"CPU线程数={process.num_threads()}",
+        ])
+    except ImportError:
+        details.append("进程监测未启用，请安装 psutil")
+    except Exception as exc:
+        details.append(f"进程监测异常={type(exc).__name__}")
+    try:
+        if torch.cuda.is_available():
+            device = torch.cuda.current_device()
+            details.extend([
+                f"CUDA={device}:{torch.cuda.get_device_name(device)}",
+                f"已分配显存={torch.cuda.memory_allocated(device) / 1024**3:.2f}GB",
+                f"缓存显存={torch.cuda.memory_reserved(device) / 1024**3:.2f}GB",
+                f"进程峰值显存={torch.cuda.max_memory_allocated(device) / 1024**3:.2f}GB",
+            ])
+        else:
+            details.append("CUDA不可用")
+    except Exception as exc:
+        details.append(f"显存监测异常={type(exc).__name__}")
+    print(f"[实时扫描进度] {completed}/{total} | " + " | ".join(details), flush=True)
+
+
+_REALTIME_SCAN_LOCK = Lock()
+
+
+def _single_realtime_scan(func):
+    @wraps(func)
+    def guarded(*args, **kwargs):
+        if not _REALTIME_SCAN_LOCK.acquire(blocking=False):
+            return jsonify({"success": False, "error": "实时扫描正在运行，请等待本次扫描完成"}), 429
+        try:
+            return func(*args, **kwargs)
+        finally:
+            _REALTIME_SCAN_LOCK.release()
+    return guarded
+
+
 @app.route('/api/realtime_scan', methods=['POST'])
+@_single_realtime_scan
 def realtime_scan():
     """
     实时查找：只扫每只股票最近 N 天（N = 用户框选区间的实际交易日数）
@@ -699,7 +744,7 @@ def realtime_scan():
     AI_CLASS_MAP = {"BA": 1, "BeA": 0}
     target_idx = AI_CLASS_MAP.get(mode_index)
     from few_shot_utils import get_ai_engine
-    ai_engine = get_ai_engine()
+    ai_engine = None
 
     # 生成规则过滤函数
     ai_filter_func = None
@@ -738,11 +783,20 @@ def realtime_scan():
     results = []
     stats = {"total": 0, "pass_visual": 0, "pass_rule": 0}
     _rule_blocked = []  # 被规则拒绝的候选，用于自动放宽回退
+    blocked_count = 0
+    is_yolo_model = os.path.exists(os.path.join('custom_modes', f'{mode_index}_yolo.pt'))
+    analysis_mode = _resolve_analysis_mode(mode_index) if is_yolo_model else None
+
+    def retain_candidate(collection, candidate):
+        collection.append(candidate)
+        collection.sort(key=lambda item: item.get('dtw_daily', 0), reverse=True)
+        del collection[100:]
 
     max_ma = max(ma_list) if ma_list else 20
     # 周线需要额外历史：max_ma 周 + window_size 周 ≈ (max_ma + window_size) * 7 天
     weekly_extend_days = (max_ma + window_size) * 7 + 30
 
+    _log_realtime_resources(0, len(stock_pool), start_time)
     for index, stock in enumerate(stock_pool):
         code = stock['code'] if isinstance(stock, dict) else stock
         raw_name = stock['name'] if isinstance(stock, dict) and 'name' in stock else code
@@ -757,6 +811,7 @@ def realtime_scan():
                 continue
             df_raw['trade_date'] = pd.to_datetime(df_raw['trade_date'])
             df_raw = df_raw.sort_values('trade_date').reset_index(drop=True)
+            weekly_source = df_raw
             df_raw = calculate_ma(df_raw, ma_list)
             if df_raw.empty:
                 continue
@@ -768,7 +823,10 @@ def realtime_scan():
             # --- 周线：取与日线 end_date 对齐的窗口 ---
             weekly_window = None
             weekly_start = (end_dt - pd.Timedelta(days=weekly_extend_days)).strftime('%Y-%m-%d')
-            df_w_raw = get_stock_data(ts_code, weekly_start, end_dt.strftime('%Y-%m-%d'), data_folder=data_folder)
+            df_w_raw = weekly_source.loc[
+                (weekly_source['trade_date'] >= pd.to_datetime(weekly_start))
+                & (weekly_source['trade_date'] <= end_dt)
+            ].copy()
             if df_w_raw is not None and not df_w_raw.empty:
                 df_w_raw['trade_date'] = pd.to_datetime(df_w_raw['trade_date'])
                 df_w_raw = df_w_raw.sort_values('trade_date').reset_index(drop=True)
@@ -783,8 +841,6 @@ def realtime_scan():
             min5_window = None
 
             # === Stage 0: YOLO 初筛（仅 YOLO 模型）===
-            yolo_model_path = os.path.join('custom_modes', f'{mode_index}_yolo.pt')
-            is_yolo_model = os.path.exists(yolo_model_path)
             yolo_confidence = None
 
             if is_yolo_model:
@@ -792,15 +848,13 @@ def realtime_scan():
                 context_days = min(150, len(df_raw))
                 context_df = df_raw.tail(context_days).copy()
                 try:
-                    import sys as _sys
-                    _yolo_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'few_shot_learning', 'yolo0623')
-                    if _yolo_dir not in _sys.path:
-                        _sys.path.insert(0, _yolo_dir)
-                    from main import detect_pattern_yolo as _detect_yolo
+                    from few_shot_learning.yolo0623.main import detect_pattern_yolo as _detect_yolo
                     yolo_hits = _detect_yolo(context_df, ma_list, mode_index, conf_threshold=0.15, img_size=416,
-                                             analysis_mode=_resolve_analysis_mode(mode_index))
+                                             analysis_mode=analysis_mode, batch_size=1)
                 except Exception as e:
                     print(f"    YOLO检测出错: {e}")
+                    if isinstance(e, torch.cuda.OutOfMemoryError):
+                        raise
                     yolo_hits = []
 
                 if not yolo_hits:
@@ -808,9 +862,13 @@ def realtime_scan():
                 yolo_confidence = yolo_hits[0]['confidence']
 
             # === 阶段1：视觉粗筛 ===
-            score_daily = ai_engine.get_score(daily_window, ma_list, target_idx, mode_index)
+            # YOLO 模型没有少样本原型时，原评分为 0，无需创建 ResNet 占用显存。
+            needs_resnet = not is_yolo_model
+            if needs_resnet and ai_engine is None:
+                ai_engine = get_ai_engine()
+            score_daily = ai_engine.get_score(daily_window, ma_list, target_idx, mode_index) if needs_resnet else 0.0
             score_weekly = 0.0
-            if weekly_window is not None:
+            if needs_resnet and weekly_window is not None:
                 score_weekly = ai_engine.get_score(weekly_window, ma_list, target_idx, mode_index)
             score_min5 = None  # 5分钟线暂无
 
@@ -850,22 +908,30 @@ def realtime_scan():
             if ai_filter_func is not None:
                 try:
                     if not ai_filter_func(daily_window):
-                        _rule_blocked.append(candidate)
+                        blocked_count += 1
+                        retain_candidate(_rule_blocked, candidate)
                         continue
                 except Exception:
                     pass  # 规则报错则放行
             stats["pass_rule"] += 1
-            results.append(candidate)
+            retain_candidate(results, candidate)
 
+        except torch.cuda.OutOfMemoryError:
+            return jsonify({"success": False, "error": "实时扫描显存不足，任务已停止，请检查同卡其他进程",
+                            "stats": stats}), 503
         except Exception as e:
             print(f"\n  ⚠ {ts_code} 扫描出错: {e}")
             continue
 
+        finally:
+            if (index + 1) % 100 == 0 or index + 1 == len(stock_pool):
+                _log_realtime_resources(index + 1, len(stock_pool), start_time)
+
     # 如果LLM规则过滤过严（通过率0%），自动放宽回退
     if ai_filter_func is not None and stats['pass_rule'] == 0 and _rule_blocked:
-        print(f"⚠️ [自动放宽] LLM规则过滤过严（通过率0%），跳过规则过滤，返回全部{len(_rule_blocked)}个候选")
+        print(f"⚠️ [自动放宽] LLM规则过滤过严（通过率0%），跳过规则过滤，命中{blocked_count}个候选，返回前100条")
         results = _rule_blocked
-        stats['pass_rule'] = len(results)
+        stats['pass_rule'] = blocked_count
 
     # 默认按 DTW 日线相似度排序
     results.sort(key=lambda x: x.get('dtw_daily', 0), reverse=True)
@@ -876,7 +942,7 @@ def realtime_scan():
     return jsonify({
         "success": True,
         "result": results[:100],
-        "count": len(results),
+        "count": stats["pass_rule"],
         "stats": stats,
     })
 

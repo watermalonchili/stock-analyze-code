@@ -11,6 +11,7 @@ matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 import io
 import os
+from threading import Lock, RLock
 
 # 均线颜色配置
 MA_COLORS = {
@@ -49,6 +50,8 @@ class KLineAIEngine:
         self.model = FewShotKLineModel().to(self.device)
         self.model.eval()
         self.base_model_path = model_path
+        self._loaded_adapter = None
+        self._score_lock = RLock()
 
     def prepare_tensor(self, window_df, ma_list, analysis_mode='MA'):
         """根据分析模式生成对应的图片（均线图 或 K线蜡烛图），与训练时一致"""
@@ -125,11 +128,14 @@ class KLineAIEngine:
         return 'MA'
 
     def get_score(self, window_df, ma_list, target_idx, mode_index):
+        with self._score_lock:
+            return self._get_score(window_df, ma_list, target_idx, mode_index)
+
+    def _get_score(self, window_df, ma_list, target_idx, mode_index):
         """
         【2-Way 原型分类概率计算】
         """
         analysis_mode = self.get_analysis_mode(mode_index)
-        input_tensor = self.prepare_tensor(window_df, ma_list, analysis_mode)
 
         # 1. 动态加载该自定义模型的专属特征重心 (.npy)
         pos_proto = self.get_custom_prototype(mode_index)
@@ -147,13 +153,19 @@ class KLineAIEngine:
         custom_adapter = os.path.join("custom_modes", f"{mode_index}_adapter.pth")
         load_path = custom_adapter if os.path.exists(custom_adapter) else self.base_model_path
 
-        try:
-            self.model.adapter.load_state_dict(torch.load(load_path, map_location=self.device))
-            self.model.eval()
-        except Exception as e:
-            print(f"警告: 加载适配器权重失败 {e}，将使用基础权重。")
+        adapter_key = (os.path.abspath(load_path), os.stat(load_path).st_mtime_ns) if os.path.isfile(load_path) else None
+        if adapter_key is not None and adapter_key != self._loaded_adapter:
+            try:
+                # 先读到 CPU，避免重复加载权重时额外占用显存。
+                state = torch.load(load_path, map_location='cpu')
+                self.model.adapter.load_state_dict(state)
+                self.model.eval()
+                self._loaded_adapter = adapter_key
+            except Exception as e:
+                print(f"警告: 加载适配器权重失败 {e}，将使用基础权重。")
 
-        with torch.no_grad():
+        input_tensor = self.prepare_tensor(window_df, ma_list, analysis_mode)
+        with torch.inference_mode():
             # 4. 提取当前窗口的高维特征向量
             query_feat = self.model(input_tensor).flatten().cpu().numpy()
 
@@ -172,12 +184,14 @@ class KLineAIEngine:
 
 
 _instance = None
+_instance_lock = Lock()
 
 
 def get_ai_engine():
     global _instance
-    if _instance is None:
-        base_dir = os.path.dirname(os.path.abspath(__file__))
-        model_path = os.path.join(base_dir, "kline_adapter.pth")
-        _instance = KLineAIEngine(model_path=model_path)
+    with _instance_lock:
+        if _instance is None:
+            base_dir = os.path.dirname(os.path.abspath(__file__))
+            model_path = os.path.join(base_dir, "kline_adapter.pth")
+            _instance = KLineAIEngine(model_path=model_path)
     return _instance

@@ -9,6 +9,8 @@ import sys
 import numpy as np
 import pandas as pd
 import torch
+from threading import RLock
+from functools import wraps
 
 # 确保能导入项目根目录的模块
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
@@ -387,8 +389,18 @@ def train_yolo(dataset_yaml, mode_index, epochs=80, imgsz=416):
 # ======================== YOLO 推理检测 ========================
 
 _yolo_models = {}
+_yolo_inference_lock = RLock()
 
 
+def _serialized_yolo(func):
+    @wraps(func)
+    def wrapped(*args, **kwargs):
+        with _yolo_inference_lock:
+            return func(*args, **kwargs)
+    return wrapped
+
+
+@_serialized_yolo
 def load_yolo_model(mode_index):
     """加载并缓存 YOLO 模型"""
     if mode_index not in _yolo_models:
@@ -396,7 +408,14 @@ def load_yolo_model(mode_index):
         model_path = os.path.join(PROJECT_ROOT, 'custom_modes', f'{mode_index}_yolo.pt')
         if not os.path.exists(model_path):
             return None
-        _yolo_models[mode_index] = YOLO(model_path)
+        _yolo_models.clear()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        model = YOLO(model_path)
+        device = 'cuda:0' if torch.cuda.is_available() else 'cpu'
+        model.to(device)
+        _yolo_models[mode_index] = model
+        print(f"[YOLO模型加载] PID={os.getpid()} model={mode_index} device={device}", flush=True)
     return _yolo_models[mode_index]
 
 
@@ -466,6 +485,7 @@ def _dedupe_detections(detections):
     return kept
 
 
+@_serialized_yolo
 def detect_pattern_yolo_batch(stock_frames, ma_list, mode_index, img_size=IMAGE_SIZE,
                               conf_threshold=0.3,
                               days_per_image=INFERENCE_DAYS_PER_IMAGE,
