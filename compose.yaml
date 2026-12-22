@@ -1,0 +1,49 @@
+services:
+  backend:
+    image: stock-system-backend:latest
+    platform: linux/amd64
+    build:
+      context: .
+      dockerfile: deploy/backend.Dockerfile
+    restart: unless-stopped
+    init: true
+    env_file: .env
+    environment:
+      DATA_FOLDER: /data
+      FIVE_YEAR_DATA_FOLDER: /five-year-data
+      OMP_NUM_THREADS: "4"
+      MKL_NUM_THREADS: "4"
+      OPENBLAS_NUM_THREADS: "4"
+    volumes:
+      - ./runtime/data:/data:ro
+      - ./runtime/five-year-data:/five-year-data:ro
+      - ./runtime/custom_modes:/app/custom_modes
+      - ./runtime/model-images:/app/few_shot_learning/version525/data/Images
+      - ./runtime/public:/app/public
+      - ./runtime/state:/state
+      - ./runtime/weights:/weights:ro
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5000/get_modeListSelf_new', timeout=10)"]
+      interval: 30s
+      timeout: 15s
+      start_period: 120s
+      retries: 3
+  frontend:
+    image: stock-system-frontend:latest
+    platform: linux/amd64
+    build:
+      context: .
+      dockerfile: deploy/frontend.Dockerfile
+    ports:
+      - "${HTTP_PORT:-8080}:80"
+    depends_on:
+      backend:
+        condition: service_healthy
+    restart: unless-stopped

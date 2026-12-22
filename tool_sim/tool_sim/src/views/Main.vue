@@ -882,7 +882,7 @@ const getResult = async() => {
       console.log("searchInfo----", store.state.searchInfo)
       // 获取股票模式检测结果
       const response = await axios.post(
-        `http://127.0.0.1:5000/detect_stock_mode?timestamp=${timestamp}`,
+        `${process.env.VUE_APP_API_BASE_URL || 'http://127.0.0.1:5000'}/detect_stock_mode?timestamp=${timestamp}`,
         {
           pool: searchInfo.stockList, // 备选股票池
           base_code: store.state.modeInfo.index,
@@ -913,7 +913,7 @@ const getResult = async() => {
       resultType.value = true;
       // 获取金叉检测结果
       const response = await axios.post(
-        `http://127.0.0.1:5000/detect_golden_cross?timestamp=${timestamp}`,
+        `${process.env.VUE_APP_API_BASE_URL || 'http://127.0.0.1:5000'}/detect_golden_cross?timestamp=${timestamp}`,
         {
           pool: searchInfo.stockList, // 备选股票池
           start_date: searchInfo.searchStartDate, // 开始时间
@@ -937,7 +937,7 @@ const getResult = async() => {
       try {
         resultMode.value = true;
         const response = await axios.post(
-          `http://127.0.0.1:5000/detect_bullish_arrangement?timestamp=${timestamp}`,
+          `${process.env.VUE_APP_API_BASE_URL || 'http://127.0.0.1:5000'}/detect_bullish_arrangement?timestamp=${timestamp}`,
           {
             pool: searchInfo.stockList, // 备选股票池
             start_date: searchInfo.searchStartDate, // 开始时间

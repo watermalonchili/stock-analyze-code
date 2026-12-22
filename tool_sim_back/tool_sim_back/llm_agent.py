@@ -1,11 +1,19 @@
 import os
+from pathlib import Path
 import json
 import re
 from openai import OpenAI
 
 # 初始化 DeepSeek 客户端
 # 注意：在生产环境中建议将 API Key 放在环境变量中
-DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY")
+DEEPSEEK_API_KEY = os.environ.get("DEEPSEEK_API_KEY", "")
+if not DEEPSEEK_API_KEY:
+    local_env = Path(__file__).with_name(".env")
+    if local_env.is_file():
+        for line in local_env.read_text(encoding="utf-8-sig").splitlines():
+            if line.startswith("DEEPSEEK_API_KEY="):
+                DEEPSEEK_API_KEY = line.split("=", 1)[1].strip()
+                break
 
 client = OpenAI(
     api_key=DEEPSEEK_API_KEY,

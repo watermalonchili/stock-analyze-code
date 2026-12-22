@@ -622,7 +622,7 @@ import ModelUsage from "@/views/ModelUsage.vue";
 // ==================== 全局状态与常量 ====================
 const store = useStore();
 
-const API_BASE_URL = 'http://127.0.0.1:5000';
+const API_BASE_URL = (process.env.VUE_APP_API_BASE_URL || 'http://127.0.0.1:5000');
 const upColor = '#ec0000';
 const downColor = '#00da3c';
 const BRUSH_HISTORY_FILE = 'brush_history.json';

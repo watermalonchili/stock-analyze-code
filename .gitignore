@@ -21,3 +21,12 @@ stock-analyze-code.zip
 # ===== 运行时生成数据（不推送）=====
 brush_history.json
 savepng/
+
+# Deployment secrets and generated artifacts
+.env
+.env.*
+!.env.example
+deploy/bundle/
+deploy/*.log
+deploy/*-check.json
+*.tar

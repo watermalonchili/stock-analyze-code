@@ -453,7 +453,7 @@ const imageList = ref([]);
 const loading = ref(true);
 const fetchImages = async () => {
   const timestamp = new Date().getTime();
-  const API_BASE_URL = 'http://127.0.0.1:5000';
+  const API_BASE_URL = (process.env.VUE_APP_API_BASE_URL || 'http://127.0.0.1:5000');
   const folderName = store.state.newSearchInfo.baseFolder;
   try {
     loading.value = true;
@@ -1113,7 +1113,7 @@ const autoCalibrateAndSave = async () => {
   // 2. 发送给后端，更新 JSON 中的记录
   try {
     const timestamp = store.state.newSearchInfo.savedBrushTimeRanges[0]?.saveTime; // 获取当前基准片段的时间戳
-    await axios.post('http://127.0.0.1:5000/update_brush_params', {
+    await axios.post(`${process.env.VUE_APP_API_BASE_URL || 'http://127.0.0.1:5000'}/update_brush_params`, {
       timestamp: timestamp,
       new_volatility: parseFloat(avgAmp)
     });
@@ -1141,7 +1141,7 @@ const submitNegativeSample = async (row) => {
     .map(maItem => Number(maItem.slice(2))) || [4, 8, 12, 16, 20, 47];
 
   try {
-    const res = await axios.post('http://127.0.0.1:5000/submit_feedback', {
+    const res = await axios.post(`${process.env.VUE_APP_API_BASE_URL || 'http://127.0.0.1:5000'}/submit_feedback`, {
       mode_index: modeIndex,
       feedback_type: 'dislike',
       recent_data: row.recent_data_raw,
@@ -1502,7 +1502,7 @@ const batchCalibrate = async () => {
   }
   calibrating.value = true;
   try {
-    const res = await axios.post('http://127.0.0.1:5000/api/calibrate_features', {
+    const res = await axios.post(`${process.env.VUE_APP_API_BASE_URL || 'http://127.0.0.1:5000'}/api/calibrate_features`, {
       mode_index: store.state.modeInfo?.index || '',
       ratings: ratedItems.map(item => ({
         rating: item.userRating,
@@ -1568,7 +1568,7 @@ const regenerateFromFeedback = async () => {
 
   syntheticGenerating.value = true;
   try {
-    const res = await axios.post('http://127.0.0.1:5000/api/generate_synthetic_samples', {
+    const res = await axios.post(`${process.env.VUE_APP_API_BASE_URL || 'http://127.0.0.1:5000'}/api/generate_synthetic_samples`, {
       seeds,
       condition_skeleton: skeleton,
       condition_features: features,
@@ -1629,7 +1629,7 @@ const generateAISamples = async () => {
 
   syntheticGenerating.value = true;
   try {
-    const res = await axios.post('http://127.0.0.1:5000/api/generate_synthetic_samples', {
+    const res = await axios.post(`${process.env.VUE_APP_API_BASE_URL || 'http://127.0.0.1:5000'}/api/generate_synthetic_samples`, {
       seeds,
       condition_skeleton: skeleton,
       condition_features: features,

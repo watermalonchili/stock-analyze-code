@@ -1912,7 +1912,7 @@ const store = createStore({
         async fetchModeListSelf({ commit }) {
             try {
                 const timestamp = new Date().getTime();
-                const API_BASE_URL = 'http://127.0.0.1:5000'
+                const API_BASE_URL = (process.env.VUE_APP_API_BASE_URL || 'http://127.0.0.1:5000')
                 const response = await axios.get(`${API_BASE_URL}/get_modeListSelf_new?timestamp=${timestamp}`)
                 if (response.data.success) {
                     commit('SET_MODE_LIST_SELF', response.data.data)
@@ -1930,7 +1930,7 @@ const store = createStore({
             try {
                 // 调用后端新增接口
                 const timestamp = new Date().getTime();
-                const API_BASE_URL = 'http://127.0.0.1:5000'
+                const API_BASE_URL = (process.env.VUE_APP_API_BASE_URL || 'http://127.0.0.1:5000')
                 const response = await axios.post(`${API_BASE_URL}/add_modeListSelf_new?timestamp=${timestamp}`, newMode)
 
                 // 后端成功写入后，更新本地状态

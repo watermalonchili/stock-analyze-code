@@ -1,0 +1,9 @@
+# Local CPU verification only; the server uses the root compose.yaml.
+services:
+  backend:
+    deploy:
+      resources:
+        reservations:
+          devices: !reset []
+    env_file: !override
+      - ${STOCK_ENV_FILE:-../.env}

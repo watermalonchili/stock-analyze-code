@@ -198,7 +198,7 @@ const loading = ref(true);
 // 获取图片列表函数（修改版）
 const fetchImages = async () => {
   const timestamp = new Date().getTime();
-  const API_BASE_URL = 'http://127.0.0.1:5000';
+  const API_BASE_URL = (process.env.VUE_APP_API_BASE_URL || 'http://127.0.0.1:5000');
   const folderName = toRaw(customTableData.value)[0].index;
 
   try {
