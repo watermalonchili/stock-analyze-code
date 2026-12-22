@@ -1,6 +1,7 @@
 import json
 import os
 import shutil
+from state_store import STATE_LOCK, read_state, write_state
 
 # 动态获取当前脚本所在目录的绝对路径（项目根目录）
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -11,25 +12,28 @@ JSON_FILE_PATH = os.path.join(BASE_DIR, 'modeListSelf.json')
 
 def init_json_file():
     """初始化JSON文件"""
-    if not os.path.exists(JSON_FILE_PATH):
-        with open(JSON_FILE_PATH, 'w', encoding='utf-8') as f:
-            json.dump([], f, ensure_ascii=False, indent=2)
+    with STATE_LOCK:
+        if not os.path.exists(JSON_FILE_PATH):
+            write_state(JSON_FILE_PATH, [])
 
 
 def read_json_data():
     """读取JSON文件数据"""
-    init_json_file()
-    with open(JSON_FILE_PATH, 'r', encoding='utf-8') as f:
-        try:
-            return json.load(f)
-        except json.JSONDecodeError:
-            return []
+    with STATE_LOCK:
+        init_json_file()
+        return read_state(JSON_FILE_PATH, [])
 
 
 def write_json_data(data):
     """写入数据到JSON文件"""
-    with open(JSON_FILE_PATH, 'w', encoding='utf-8') as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
+    write_state(JSON_FILE_PATH, data)
+
+
+def register_model(entry):
+    with STATE_LOCK:
+        modes = [mode for mode in read_json_data() if mode.get('name') != entry['name']]
+        modes.append(entry)
+        write_json_data(modes)
 
 
 def move_images_to_new_folder(new_folder_name):

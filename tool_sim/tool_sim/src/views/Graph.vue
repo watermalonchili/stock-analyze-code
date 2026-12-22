@@ -107,6 +107,7 @@ function calculateMA(dayCount, data) {
 const chartRef111 = ref(null);
 let myChart = null;
 let rawDataGlobal = null;
+let dataRequestId = 0;
 
 function formatDateToLocal(date) {
   const year = date.getFullYear();
@@ -129,16 +130,6 @@ watch(
         return;
       }
       if (endIndex === -1) endIndex = rawDataGlobal.categoryData.length - 1;
-      myChart.dispatchAction({
-        type: "brush",
-        areas: [
-          {
-            brushType: "lineX",
-            coordRange: [newStartDate, newEndDate],
-            xAxisIndex: 0,
-          },
-        ],
-      });
       myChart.dispatchAction({
         type: "dataZoom",
         start: (startIndex / rawDataGlobal.categoryData.length) * 100,
@@ -195,16 +186,6 @@ watch(() => props.selectedDatePreset, (newPreset) => {
     endPercent = (endIndex / totalDataPoints) * 100 + 0.1;
   }
   myChart.dispatchAction({
-    type: "brush",
-    areas: [
-      {
-        brushType: "lineX",
-        coordRange: [coordRangeStart, coordRangeEnd],
-        xAxisIndex: 0,
-      },
-    ],
-  });
-  myChart.dispatchAction({
     type: "dataZoom",
     start: startPercent,
     end: endPercent,
@@ -212,7 +193,7 @@ watch(() => props.selectedDatePreset, (newPreset) => {
 });
 
 watch(() => props.isZoomLocked, (newVal) => {
-  if (myChart) {
+  if (myChart && rawDataGlobal) {
     const option = myChart.getOption();
     if (option.dataZoom && option.dataZoom.length > 0) {
       option.dataZoom.forEach(zoom => {
@@ -259,15 +240,43 @@ const clearActiveBrush = () => {
 
 
 
+const resolveBrushDates = (start, end) => {
+  if (!rawDataGlobal) return null;
+  const dates = rawDataGlobal.categoryData;
+  const startIndex = typeof start === 'number' ? start : dates.indexOf(start);
+  const endIndex = typeof end === 'number' ? end : dates.indexOf(end);
+  if (![startIndex, endIndex].every(index =>
+    Number.isInteger(index) && index >= 0 && index < dates.length
+  )) return null;
+  return [dates[Math.min(startIndex, endIndex)], dates[Math.max(startIndex, endIndex)]];
+};
+
 const fetchDataAndUpdateChart = async () => {
-  console.log('[Graph.vue] fetchDataAndUpdateChart called.');
+  const requestId = ++dataRequestId;
+  const code = props.code;
+  rawDataGlobal = null;
+  currentActiveBrush.value = null;
+  emit('brush-updated', null);
+  if (myChart) myChart.clear();
   if (chartRef111.value) {
     if (!myChart) {
       myChart = echarts.init(chartRef111.value);
 
       myChart.on('brushSelected', function (params) {
+        if (!rawDataGlobal) return;
         if (params.batch.length > 0 && params.batch[0].areas.length > 0) {
           const selectedArea = params.batch[0].areas[0];
+          const range = selectedArea.coordRange;
+          const dates = range && resolveBrushDates(
+            selectedArea.brushType === 'rect' ? range[0]?.[0] : range[0],
+            selectedArea.brushType === 'rect' ? range[1]?.[0] : range[1]
+          );
+          if (!dates) {
+            currentActiveBrush.value = null;
+            emit('brush-updated', null);
+            return;
+          }
+          const [startDate, endDate] = dates;
           console.log('[Graph.vue] Selected area detected:', selectedArea);
           // 根据画框类型获取对应的DOM元素
           let brushElement = null;
@@ -286,8 +295,8 @@ const fetchDataAndUpdateChart = async () => {
             const xAxis = myChart.getModel().getComponent('xAxis', 0);
             const grid = myChart.getModel().getComponent('grid', 0);
             if (xAxis && grid && grid.coordinateSystem) {
-              const startX = myChart.convertToPixel({ xAxisIndex: 0 }, selectedArea.coordRange[0]);
-              const endX = myChart.convertToPixel({ xAxisIndex: 0 }, selectedArea.coordRange[1]);
+              const startX = myChart.convertToPixel({ xAxisIndex: 0 }, startDate);
+              const endX = myChart.convertToPixel({ xAxisIndex: 0 }, endDate);
               const gridRect = grid.coordinateSystem.getRect();
               
               pixelPosition = {
@@ -312,27 +321,18 @@ const fetchDataAndUpdateChart = async () => {
 
           let brushInfo;
           if (selectedArea.brushType === 'rect') {
-            const startXIndex = selectedArea.coordRange[0][0];
-            const endXIndex = selectedArea.coordRange[1][0];
-            console.log('[Graph.vue] Rect brush selected from X index:', startXIndex, 'to', endXIndex);
             const startYValue = selectedArea.coordRange[0][1];
             const endYValue = selectedArea.coordRange[1][1];
             
             brushInfo = {
               type: 'rect',
-              startDate: rawDataGlobal.categoryData[startXIndex],
-              endDate: rawDataGlobal.categoryData[endXIndex],
+              startDate,
+              endDate,
               yRange: [startYValue, endYValue],
               pixelPosition: pixelPosition
             };
           }
           else { // brushType === 'lineX'
-            const startVal = selectedArea.coordRange[0];
-            const endVal = selectedArea.coordRange[1];
-            console.log('[Graph.vue] lineX coordRange values:', startVal, endVal, 'types:', typeof startVal, typeof endVal);
-            // coordRange may be indices (number) or category values (string) depending on ECharts version
-            const startDate = typeof startVal === 'number' ? rawDataGlobal.categoryData[startVal] : startVal;
-            const endDate = typeof endVal === 'number' ? rawDataGlobal.categoryData[endVal] : endVal;
             brushInfo = {
               type: 'lineX',
               startDate,
@@ -350,25 +350,26 @@ const fetchDataAndUpdateChart = async () => {
     }
     try {
       console.log(`[Graph.vue] Fetching data for code: ${props.code}.json`);
-      const response = await axios.get(`/data/${props.code}.json`);
+      const response = await axios.get(`/data/${code}.json`);
+      if (requestId !== dataRequestId) return;
       const rawData = response.data;
+      if (!Array.isArray(rawData) || !rawData.length || rawData.some(row =>
+        !Array.isArray(row) || row.length < 6 || typeof row[0] !== 'string' ||
+        !row.slice(1, 6).every(Number.isFinite)
+      )) {
+        throw new Error('行情数据格式无效或为空');
+      }
       rawDataGlobal = splitData(rawData);
       console.log('[Graph.vue] Data fetched and split successfully.');
       setChartOption();
       console.log('[Graph.vue] Chart option set after data fetch.');
 
-      // Dispatch initial brush for a default view
-      myChart.dispatchAction({
-        type: "brush",
-        areas: [
-          {
-            brushType: "lineX",
-            coordRange: ["2020-01-01", "2020-12-31"], // Default range for initial view
-            xAxisIndex: 0,
-          },
-        ],
-      });
     } catch (error) {
+      if (requestId !== dataRequestId) return;
+      rawDataGlobal = null;
+      currentActiveBrush.value = null;
+      emit('brush-updated', null);
+      myChart.clear();
       console.error("[Graph.vue] Failed to get data:", error);
     }
   } else {
@@ -624,28 +625,19 @@ watch(() => props.checkListMAOption, () => {
       console.log("[Graph.vue] MA line selection changed, starting chart refresh.");
       setChartOption(); // This will re-apply the option with new MA lines and updated brush/dataZoom lock
       
-      // Re-dispatch brush and dataZoom to ensure the view aligns with new options
+      clearActiveBrush();
+      // Restore the visible date window without creating a selection.
       const newStartDate = props.startDate;
       const newEndDate = props.endDate;
       
       const startIndex = rawDataGlobal.categoryData.findIndex((d) => d >= newStartDate);
       let endIndex = rawDataGlobal.categoryData.findIndex((d) => d >= newEndDate);
       if (startIndex === -1) {
-        console.warn("[Graph.vue] checkListMAOption watch: Start date not found, skipping brush/dataZoom dispatch.");
+        console.warn("[Graph.vue] checkListMAOption watch: Start date not found, skipping dataZoom dispatch.");
         return;
       }
       if (endIndex === -1) endIndex = rawDataGlobal.categoryData.length - 1;
       
-      myChart.dispatchAction({
-        type: "brush",
-        areas: [
-          {
-            brushType: "lineX",
-            coordRange: [newStartDate, newEndDate],
-            xAxisIndex: 0,
-          },
-        ],
-      });
       myChart.dispatchAction({
         type: "dataZoom",
         start: (startIndex / rawDataGlobal.categoryData.length) * 100,
@@ -660,7 +652,7 @@ watch(() => props.checkListMAOption, () => {
 );
 
 watch(() => props.analysisMode, (newMode) => {
-  if (myChart) {
+  if (myChart && rawDataGlobal) {
     myChart.dispatchAction({
       type: 'legendToggleSelect',
       name: '个股'
@@ -685,47 +677,35 @@ watch(() => props.code,() => {
 });
 
 const getDataByRange = (start, end) => {
-  // 1. 获取当前图表的完整配置项
-  if (!myChart) return null;
-  const option = myChart.getOption();
+  if (!rawDataGlobal) return null;
+  const dates = resolveBrushDates(start, end);
+  if (!dates) return null;
 
-  // 2. 获取 X 轴上的所有日期数据
-  const xAxisData = option.xAxis[0].data;
-  if (!xAxisData) return null;
-
-  // 3. 寻找选定日期的索引位置
-  const startIndex = xAxisData.findIndex(d => d === start);
-  const endIndex = xAxisData.findIndex(d => d === end);
-
-  if (startIndex === -1 || endIndex === -1) {
-    console.error("在图表中未找到指定的日期区间:", start, end);
-    return null;
-  }
-
-  // 【核心修复：找到图表中的 K 线序列（类型为 candlestick）】
-  const klineSeries = option.series.find(s => s.type === 'candlestick');
-  const klineRawData = klineSeries ? klineSeries.data : [];
+  const { categoryData, values } = rawDataGlobal;
+  const startIndex = categoryData.indexOf(dates[0]);
+  const endIndex = categoryData.indexOf(dates[1]);
+  const maSeries = props.checkListMAOption.slice(1).map(name => ({
+    name,
+    data: calculateMA(parseInt(name.replace("MA", "")), rawDataGlobal)
+  }));
 
   const result =[];
   // 4. 遍历该索引区间，提取每一天的 K 线和均线数值
   for (let i = startIndex; i <= endIndex; i++) {
-    const dayObj = { trade_date: xAxisData[i] };
+    const dayObj = { trade_date: categoryData[i] };
 
     // 【新增：提取开、收、低、高数据】
     // Echarts 蜡烛图数据格式通常是 [open, close, lowest, highest]
-    if (klineRawData[i]) {
-      dayObj.open = klineRawData[i][0];
-      dayObj.close = klineRawData[i][1];
-      dayObj.low = klineRawData[i][2];
-      dayObj.high = klineRawData[i][3];
+    if (values[i]) {
+      dayObj.open = values[i][0];
+      dayObj.close = values[i][1];
+      dayObj.low = values[i][2];
+      dayObj.high = values[i][3];
     }
 
     // 提取用户选中的 MA 均线数据
-    props.checkListMAOption.forEach(maName => {
-      const seriesItem = option.series.find(s => s.name === maName);
-      if (seriesItem && seriesItem.data) {
-        dayObj[maName] = seriesItem.data[i];
-      }
+    maSeries.forEach(({ name, data }) => {
+      dayObj[name] = data[i];
     });
 
     result.push(dayObj);
@@ -735,10 +715,11 @@ const getDataByRange = (start, end) => {
   return result;
 };
 const dispatchBrush = (start, end) => {
-  if (!myChart) return;
+  const dates = resolveBrushDates(start, end);
+  if (!myChart || !dates) return;
   myChart.dispatchAction({
     type: "brush",
-    areas: [{ brushType: "lineX", coordRange: [start, end], xAxisIndex: 0 }]
+    areas: [{ brushType: "lineX", coordRange: dates, xAxisIndex: 0 }]
   });
 };
 

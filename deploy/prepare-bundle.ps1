@@ -11,6 +11,10 @@ New-Item -ItemType Directory -Force $bundle | Out-Null
 Copy-Item -LiteralPath (Join-Path $root 'compose.yaml') -Destination $bundle
 Copy-Item -LiteralPath (Join-Path $root '.env.example') -Destination $bundle
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'README.md') -Destination $bundle
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'verify-container.py') -Destination $bundle
+if (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'VERIFICATION.md')) {
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'VERIFICATION.md') -Destination $bundle
+}
 $folders = @{
     'data' = (Join-Path $backend 'data/kline-data')
     'five-year-data' = (Join-Path $root 'benchmark-data/baostock-qfq-2020-2024')
@@ -68,6 +72,8 @@ if ($BuildImages) {
         if ($LASTEXITCODE -ne 0) { throw 'Image build failed' }
         & docker image save -o (Join-Path $bundle 'images.tar') stock-system-backend:latest stock-system-frontend:latest
         if ($LASTEXITCODE -ne 0) { throw 'Image export failed' }
+        $archiveHash = (Get-FileHash -LiteralPath (Join-Path $bundle 'images.tar') -Algorithm SHA256).Hash.ToLowerInvariant()
+        "$archiveHash  images.tar" | Set-Content -LiteralPath (Join-Path $bundle 'SHA256SUMS') -Encoding ascii
     } finally {
         $env:HTTP_PROXY = $oldHttpProxy
         $env:HTTPS_PROXY = $oldHttpsProxy

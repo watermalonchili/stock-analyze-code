@@ -29,4 +29,5 @@ savepng/
 deploy/bundle/
 deploy/*.log
 deploy/*-check.json
+deploy/container-*.json
 *.tar

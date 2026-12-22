@@ -12,6 +12,8 @@
 **/*.pth
 **/*.npy
 **/data
+!tool_sim/tool_sim/public/data
+!tool_sim/tool_sim/public/data/**
 **/public/savepng
 **/custom_modes
 **/runs

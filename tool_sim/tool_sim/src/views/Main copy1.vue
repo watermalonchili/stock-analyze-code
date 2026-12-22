@@ -93,7 +93,7 @@
                     <el-button plain @click="dialogVisible = true" class="custom-button btn-search-range" style="margin-top: 0px; width: 270px; margin-left: -5px; font-size: 12px;">
                       请选择待查找股票集（{{ tableDataRecent.length }} 只）
                     </el-button>
-<!--                    <DialogChoose2 :visible="dialogVisible" @close="dialogVisible = false" />-->
+                    <DialogChoose2 :visible="dialogVisible" @close="dialogVisible = false" />
                     <el-table :data="tableDataRecent" class="scrollable-div" :max-height="tableDataRecent.length > 0 ? 180 : 100" style="margin-left: 8px; margin-top: 10px; border-radius: 10px; width: 280px; margin-bottom: 10px;" border>
                       <el-table-column property="index" fixed="left" label="股票名称" width="140px" header-align="center" align="center">
                         <template #default="scope">
@@ -332,7 +332,7 @@
                   <template #footer>
                     <span class="dialog-footer">
                       <el-button @click="featureDialogVisible = false">取消</el-button>
-                      <el-button type="primary" @click="confirmFeatureAndSearch">确认特征并进行历史查找</el-button>
+                      <el-button type="primary" @click="confirmFeatureAndSearch" :loading="savingBrush">确认特征并进行历史查找</el-button>
                     </span>
                   </template>
                 </el-dialog>
@@ -615,7 +615,7 @@ import ModeCards from "@/views/ModeCards.vue";
 import ResultShow from "@/views/ResultShow.vue";
 import Graph from "@/views/Graph.vue";
 // import DialogBullish from "@/nouse/DialogBullish.vue";
-// import DialogChoose2 from "@/nouse/DialogChoose2.vue";
+import DialogChoose2 from "@/nouse/DialogChoose2.vue";
 import ModelUsage from "@/views/ModelUsage.vue";
 
 
@@ -1215,7 +1215,10 @@ const generateUid = () => 'uid-' + Math.random().toString(36).substring(2, 9);
 const openSkeletonDialog = async () => {
   const { startDate, endDate } = activeBrushData.value;
   const segmentData = graphRef.value.getDataByRange(startDate, endDate);
-  if (!segmentData || segmentData.length === 0) return;
+  if (!segmentData || segmentData.length === 0) {
+    ElMessage.warning('无法获取选区数据，请重新框选有效行情区间');
+    return;
+  }
   extractedSegmentData.value = segmentData;
 
   const loading = ElMessage({ message: '正在提取真实 K线骨架...', type: 'warning', duration: 0 });
@@ -1723,13 +1726,14 @@ const confirmAiFeatures = () => {
   ElMessage.success(`已引入 ${selected.length} 条 AI 解析特征`);
 };
 
-const loadSearchSegmentFeatures = async () => {
-  const { startDate, endDate } = activeBrushData.value;
-  const target = {
+const loadSearchSegmentFeatures = async (restoredTarget = null) => {
+  const { startDate, endDate } = activeBrushData.value || {};
+  const target = restoredTarget || {
     target_code: graphCode1.value,
     target_start_date: startDate,
     target_end_date: endDate
   };
+  searchSegmentTarget.value = null;
   try {
     const { data } = await axios.post(`${API_BASE_URL}/api/search_segment_features`, target);
     searchSegmentFeatures.value = data.features.map(feature => ({
@@ -1746,15 +1750,22 @@ const loadSearchSegmentFeatures = async () => {
   }
 };
 
-const confirmFeatureAndSearch = () => {
-  if (!searchSegmentTarget.value) return;
+const savingBrush = ref(false);
+const confirmFeatureAndSearch = async () => {
+  if (!searchSegmentTarget.value || savingBrush.value) return;
   const { target_start_date: startDate, target_end_date: endDate } = searchSegmentTarget.value;
   resetWindowScale();
+  savingBrush.value = true;
+  try {
+    await saveCurrentBrushInternal(Date.now(), startDate, endDate);
+  } catch (error) {
+    ElMessage.error(error.response?.data?.msg || error.message || "保存截图失败");
+    return;
+  } finally {
+    savingBrush.value = false;
+  }
   featureDialogVisible.value = false;
   skeletonDialogVisible.value = false;
-
-  const timestamp = new Date().getTime();
-  saveCurrentBrushInternal(timestamp, startDate, endDate);
 
   const finalFeatures = dynamicFeatures.value.filter(f => f.selected).map(f => {
     // 头肩底专属特征：按可调阈值过滤，desc 拼上比较方向 + 阈值，value 用阈值
@@ -1814,10 +1825,16 @@ const imageList = ref([]);
 const loading = ref(true);
 
 const handleImageError = (img) => {
-  img.url = 'https://picsum.photos/300/200?grayscale&blur=2';
+  if (img.loadFailed) return;
+  img.loadFailed = true;
+  img.url = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(
+    '<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><rect width="100" height="100" fill="#f2f3f5"/><text x="50" y="50" text-anchor="middle" dominant-baseline="middle" fill="#606266" font-size="12">图片加载失败</text></svg>'
+  );
 };
 
+let imageRequestId = 0;
 const fetchImages = async () => {
+  const requestId = ++imageRequestId;
   const timestamp = new Date().getTime();
   const folderName = store.state.newSearchInfo.baseFolder;
 
@@ -1827,16 +1844,21 @@ const fetchImages = async () => {
     params.append('timestamp', timestamp);
     params.append('folder', folderName);
     const response = await axios.get(`${API_BASE_URL}/get_all_screenshots`, { params });
-    if (response.data.success) {
+    if (requestId !== imageRequestId) return;
+    if (response.data.success && Array.isArray(response.data.images)) {
       imageList.value = response.data.images.map(image => ({
         ...image,
         url: `${API_BASE_URL}/get_screenshot/${encodeURIComponent(image.filename)}`
       }));
+    } else {
+      throw new Error(response.data.msg || '获取图片列表失败');
     }
   } catch (err) {
+    if (requestId !== imageRequestId) return;
+    imageList.value = [];
     console.error('获取图片失败:', err);
   } finally {
-    loading.value = false;
+    if (requestId === imageRequestId) loading.value = false;
   }
 };
 
@@ -1866,51 +1888,55 @@ const deleteServerFiles = () => {
 
 
 // ==================== 保存选区与截图 ====================
-const saveCurrentBrushInternal = (timestamp, startDate, endDate) => {
-  if (!startDate || !endDate || !timestamp) {
-    console.error("保存失败：缺少关键参数", { timestamp, startDate, endDate });
-    return;
+const saveCurrentBrushInternal = async (timestamp, startDate, endDate) => {
+  const chartDom = graphRef.value?.$refs.chartRef111;
+  if (!startDate || !endDate || !timestamp || !chartDom) {
+    throw new Error('保存失败：缺少选区或图表');
   }
 
-  savedBrushTimeRanges.value.push({
-    code: graphCode1.value,
+  const code = graphCode1.value;
+  const record = JSON.parse(JSON.stringify({
+    timestamp: timestamp,
+    code,
     startDate: startDate,
     endDate: endDate,
-    saveTime: timestamp
-  });
+    dynamicFeatures: dynamicFeatures.value,
+    analysisMode: analysisMode.value,
+    segmentData: extractedSegmentData.value,
+    custom_skeleton: skeletonPoints.value.map(p => ({
+      date: p.date,
+      price: p.price,
+      weight: p.weight || 1.0
+    })),
+    extracted_features: dynamicFeatures.value.filter(f => f.selected).map(f => ({
+      desc: f.desc,
+      hasValue: f.hasValue || false,
+      value: f.value,
+      unit: f.unit,
+      weight: f.weight
+    }))
+  }));
+  const canvas = await html2canvas(chartDom, { useCORS: true, scale: 2 });
+  const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
+  if (!blob) throw new Error('截图生成失败');
 
-  if (graphRef.value && graphRef.value.$refs.chartRef111) {
-    const chartDom = graphRef.value.$refs.chartRef111;
-    html2canvas(chartDom, { useCORS: true, scale: 2 }).then(canvas => {
-      canvas.toBlob(blob => {
-        const formData = new FormData();
-        formData.append('file', blob, `${graphCode1.value}_brush_${timestamp}.png`);
+  const formData = new FormData();
+  formData.append('file', blob, `${code}_brush_${timestamp}.png`);
 
-        axios.post(`${API_BASE_URL}/save_screenshot?timestamp=${timestamp}`, formData);
-
-        axios.post(`${API_BASE_URL}/save_brush_record`, {
-          timestamp: timestamp,
-          startDate: startDate,
-          endDate: endDate,
-          dynamicFeatures: dynamicFeatures.value,
-          analysisMode: analysisMode.value,
-          segmentData: extractedSegmentData.value,
-          custom_skeleton: skeletonPoints.value.map(p => ({
-            date: p.date,
-            price: p.price,
-            weight: p.weight || 1.0
-          })),
-          extracted_features: dynamicFeatures.value.filter(f => f.selected).map(f => ({
-            desc: f.desc,
-            hasValue: f.hasValue || false,
-            value: f.value,
-            unit: f.unit,
-            weight: f.weight
-          }))
-        });
-      }, 'image/png');
-    });
+  // 先保存记录，避免画廊出现没有对应记录的截图。
+  const { data: recordResult } = await axios.post(`${API_BASE_URL}/save_brush_record`, record);
+  if (!recordResult.success) {
+    throw new Error(recordResult.msg || '选区记录保存失败');
   }
+  const { data: screenshotResult } = await axios.post(
+    `${API_BASE_URL}/save_screenshot?timestamp=${timestamp}`, formData
+  );
+  if (!screenshotResult.success) {
+    throw new Error(screenshotResult.msg || '截图保存失败');
+  }
+
+  savedBrushTimeRanges.value.push({ code, startDate, endDate, saveTime: timestamp });
+  await fetchImages();
 };
 
 
@@ -2310,26 +2336,38 @@ const targetPoolCount = computed(() => {
 
 // ==================== 历史图片还原 ====================
 const handleImageClick = async (img) => {
-  const match = (img.filename || img.url).match(/_brush_(\d+)\.png/);
+  const filename = decodeURIComponent(img.filename || img.url).split(/[\\/]/).pop();
+  const match = filename.match(/^(\d{6}(?:_(?:week|month))?)_brush_(\d+)\.png$/);
   if (!match) return;
-  const timestamp = parseInt(match[1]);
+  const timestamp = parseInt(match[2]);
 
   try {
     const res = await axios.post(`${API_BASE_URL}/get_brush_info`, { timestamp });
 
     if (res.data.success) {
       const { startDate, endDate, dynamicFeatures: savedParams, skeletonPoints: savedPoints, custom_skeleton, extracted_features, segmentData, analysisMode: savedMode } = res.data.info;
-
+      const code = res.data.info.code || match[1];
+      await handleRowClick({ code: code.slice(0, 6) });
+      graphCode1.value = code;
+      if (savedMode) analysisMode.value = savedMode;
+      await nextTick();
+      if (!(await loadSearchSegmentFeatures({
+        target_code: code.slice(0, 6), target_start_date: startDate, target_end_date: endDate
+      }))) return;
+      for (const feature of dynamicFeatures.value) {
+        const saved = (savedParams || []).find(item => item.key === feature.key);
+        if (saved && Number.isFinite(saved.value)) feature.value = saved.value;
+      }
       activeBrushData.value = { startDate, endDate, type: 'lineX' };
       skeletonPoints.value = custom_skeleton || savedPoints || [];
-      dynamicFeatures.value = savedParams || [];
       extractedSegmentData.value = segmentData || [];
-      if (savedMode) analysisMode.value = savedMode;
       extractedFeatures.value = { startDate, endDate, autoFeatures: (extracted_features || dynamicFeatures.value).map(f => f.desc || f) };
 
       await nextTick();
       featureDialogVisible.value = true;
       ElMessage.success('已加载历史选区参数');
+    } else {
+      ElMessage.error(res.data.msg || '加载历史记录失败');
     }
   } catch (e) {
     ElMessage.error('加载历史记录失败');

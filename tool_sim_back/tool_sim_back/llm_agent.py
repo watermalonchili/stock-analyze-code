@@ -17,6 +17,10 @@ if not DEEPSEEK_API_KEY:
 
 client = OpenAI(
     api_key=DEEPSEEK_API_KEY,
+    # Use standard gzip with the CUDA base image's compression libraries.
+    default_headers={"Accept-Encoding": "gzip, deflate"},
+    timeout=60.0,
+    max_retries=1,
     base_url="https://api.deepseek.com"  # DeepSeek 的官方接口地址
 )
 

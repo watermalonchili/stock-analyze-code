@@ -8,8 +8,9 @@ import uuid
 from flask import Flask, request, jsonify
 from flask_cors import CORS
 from config import Config
-from json_config import move_images_to_new_folder, read_json_data, write_json_data
+from json_config import move_images_to_new_folder, read_json_data, write_json_data, register_model
 from utils import calculate_ma, get_stock_data
+from state_store import STATE_LOCK, read_state, write_state
 from datetime import timedelta
 from functools import lru_cache, wraps
 import os
@@ -133,166 +134,176 @@ def create_kline_skeleton_chart(df, save_path):
     plt.close()
 
 
+# Screenshot storage is shared by all four screenshot endpoints.
+_SCREENSHOT_FORMATS = {
+    '.png': 'PNG', '.jpg': 'JPEG', '.jpeg': 'JPEG',
+    '.gif': 'GIF', '.bmp': 'BMP', '.webp': 'WEBP',
+}
+
+
+def _screenshot_component(name):
+    return (
+        isinstance(name, str) and bool(name)
+        and name not in ('.', '..')
+        and not any(c in name for c in '/\\:<>|" ?*'.replace(' ', ''))
+        and not any(ord(c) < 32 or ord(c) == 127 for c in name)
+        and name == name.strip() and not name.endswith('.')
+    )
+
+
+def _screenshot_directory(folder):
+    if not _screenshot_component(folder):
+        raise ValueError("文件夹名称不合法")
+    root = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'public')
+    directory = os.path.join(root, folder)
+    if os.path.islink(root) or os.path.islink(directory):
+        raise ValueError("文件夹路径不合法")
+    if os.path.realpath(directory) != os.path.join(os.path.realpath(root), folder):
+        raise ValueError("文件夹路径不合法")
+    if os.path.exists(directory) and not os.path.isdir(directory):
+        raise ValueError("无效的图片目录路径")
+    return directory
+
+
+def _screenshot_file(directory, filename):
+    if not _screenshot_component(filename):
+        raise ValueError("文件名不合法")
+    if os.path.splitext(filename)[1].lower() not in _SCREENSHOT_FORMATS:
+        raise ValueError("不支持的图片类型")
+    path = os.path.join(directory, filename)
+    if os.path.islink(path) or (os.path.exists(path) and not os.path.isfile(path)):
+        raise ValueError("无效的图片路径")
+    return path
+
+
 CORS(app, resources={r"/save_screenshot": {
-        "origins": Config.CORS_ORIGINS,
-        "methods": ["POST", "OPTIONS"],
-        "allow_headers": ["Content-Type"],
-        "supports_credentials": True
-    }
-})
+    "origins": Config.CORS_ORIGINS,
+    "methods": ["POST", "OPTIONS"],
+    "allow_headers": ["Content-Type"],
+    "supports_credentials": True
+}})
 @app.route('/save_screenshot', methods=['POST'])
 def save_screenshot():
     try:
-        # 获取前端传入的文件夹名称，默认为 'savepng'
         folder_name = request.form.get('folder', 'savepng')
-        
-        # 检查文件夹名称是否合法（避免路径遍历攻击）
-        if not folder_name or any(c in folder_name for c in ['/', '\\', '..']):
-            return jsonify({"success": False, "msg": "文件夹名称不合法"}), 400
-        
-        # 检查是否有文件上传
-        if 'file' not in request.files:
+        save_dir = _screenshot_directory(folder_name)
+        file = request.files.get('file')
+        if file is None:
             return jsonify({"success": False, "msg": "未找到文件"}), 400
-        
-        file = request.files['file']
-        
-        # 检查文件名是否存在
-        if file.filename == '':
-            return jsonify({"success": False, "msg": "文件名不能为空"}), 400
-        
-        # 定义保存路径（public/[folder_name]文件夹）
-        save_dir = os.path.join(os.getcwd(), 'public', folder_name)
-        # 确保文件夹存在
+
+        save_path = _screenshot_file(save_dir, file.filename)
+        expected_format = _SCREENSHOT_FORMATS[os.path.splitext(file.filename)[1].lower()]
+        try:
+            with Image.open(file.stream) as image:
+                if image.format != expected_format:
+                    raise ValueError("图片内容与扩展名不匹配")
+                image.verify()
+            file.stream.seek(0)
+        except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
+            return jsonify({"success": False, "msg": "无效的图片文件"}), 400
+
+        # Write a temporary file before replacing the destination.
+        from tempfile import NamedTemporaryFile
         os.makedirs(save_dir, exist_ok=True)
-        
-        # 保存文件
-        save_path = os.path.join(save_dir, file.filename)
-        file.save(save_path)
-        
-        print(f"截图保存成功: {save_path}")
+        temporary_path = None
+        try:
+            with NamedTemporaryFile(dir=save_dir, delete=False) as temporary:
+                temporary_path = temporary.name
+                file.save(temporary)
+            os.replace(temporary_path, save_path)
+        finally:
+            if temporary_path is not None and os.path.exists(temporary_path):
+                os.unlink(temporary_path)
+
         return jsonify({
-            "success": True, 
-            "msg": "截图保存成功", 
+            "success": True,
+            "msg": "截图保存成功",
             "path": save_path,
             "filename": file.filename,
             "folder": folder_name
         })
-    
+    except ValueError as e:
+        return jsonify({"success": False, "msg": str(e)}), 400
     except Exception as e:
-        print(f"截图保存失败: {str(e)}")
-        return jsonify({"success": False, "msg": f"服务器错误: {str(e)}"}), 500
+        print(f"截图保存失败: {e}")
+        return jsonify({"success": False, "msg": "截图保存失败"}), 500
 
-# 完善CORS配置，添加图片访问路由的跨域支持
+
 CORS(app, resources={
     r"/get_all_screenshots": {
         "origins": Config.CORS_ORIGINS,
-        "methods": ['GET', "OPTIONS"],
+        "methods": ["GET", "OPTIONS"],
         "allow_headers": ["Content-Type", "Authorization"],
         "expose_headers": ["Content-Type"],
         "supports_credentials": True
     },
-    r"/get_screenshot/<path:filename>": {  # 新增图片访问路由的CORS配置
+    r"/get_screenshot/.*": {
         "origins": Config.CORS_ORIGINS,
-        "methods": ['GET', "OPTIONS"],
+        "methods": ["GET", "OPTIONS"],
         "allow_headers": ["Content-Type", "Authorization"],
         "expose_headers": ["Content-Type"],
         "supports_credentials": True
     }
 })
 
+
 @app.route('/get_all_screenshots', methods=['GET'])
 def get_all_screenshots():
-    try:
-        # 获取前端传入的文件夹名称，默认为 'savepng'
-        folder_name = request.args.get('folder', 'savepng')
-        
-        # 检查文件夹名称是否合法
-        if not folder_name or any(c in folder_name for c in ['/', '\\', '..']):
-            return jsonify({"success": False, "msg": "文件夹名称不合法"}), 400
-        
-        # 构建图片目录路径
-        save_dir = os.path.join(os.getcwd(), 'public', folder_name)
-        
-        if not os.path.exists(save_dir):
-            return jsonify({"success": False, "msg": "图片目录不存在"}), 404
-        
-        if not os.path.isdir(save_dir):
-            return jsonify({"success": False, "msg": "无效的图片目录路径"}), 400
-        
-        all_files = os.listdir(save_dir)
-        
-        image_extensions = {'.png', '.jpg', '.jpeg', '.gif', '.bmp', '.webp'}
-        image_files = [
-            file for file in all_files
-            if os.path.isfile(os.path.join(save_dir, file)) and
-            os.path.splitext(file)[1].lower() in image_extensions
-        ]
-        
-        image_list = [
-            {
-                "filename": folder_name + '\\' + file,
-                "url": f"/get_screenshot/{folder_name}/{file}", 
-                "timestamp": os.path.getmtime(os.path.join(save_dir, file))
-            }
-            for file in image_files
-        ]
+    from flask import url_for
 
-        print(image_list)
-        
+    try:
+        folder_name = request.args.get('folder', 'savepng')
+        save_dir = _screenshot_directory(folder_name)
+        image_list = []
+        if os.path.isdir(save_dir):
+            for filename in os.listdir(save_dir):
+                try:
+                    file_path = _screenshot_file(save_dir, filename)
+                    if not os.path.isfile(file_path):
+                        continue
+                    timestamp = os.path.getmtime(file_path)
+                except (ValueError, FileNotFoundError):
+                    continue
+                relative_name = f"{folder_name}/{filename}"
+                image_list.append({
+                    "filename": relative_name,
+                    "url": url_for('get_screenshot', filename=relative_name),
+                    "timestamp": timestamp
+                })
+
         image_list.sort(key=lambda x: x["timestamp"], reverse=True)
-        
         return jsonify({
             "success": True,
             "count": len(image_list),
             "images": image_list,
             "folder": folder_name
         })
-    
+    except ValueError as e:
+        return jsonify({"success": False, "msg": str(e)}), 400
     except Exception as e:
-        print(f"获取图片列表失败: {str(e)}")
-        return jsonify({"success": False, "msg": f"服务器错误: {str(e)}"}), 500
+        print(f"获取图片列表失败: {e}")
+        return jsonify({"success": False, "msg": "获取图片列表失败"}), 500
 
-# 新增图片访问路由，处理实际的图片文件请求
-@app.route('/get_screenshot/<filename>', methods=['GET'])
+
+@app.route('/get_screenshot/<path:filename>', methods=['GET'])
 def get_screenshot(filename):
-    print("filename:" , filename)
+    from flask import send_from_directory
+    from werkzeug.exceptions import NotFound
+
     try:
-        # 图片存储路径（与列表接口保持一致）
-        save_dir = os.path.join(os.getcwd(), 'public')
-        file_path = os.path.join(save_dir, filename)
+        parts = filename.replace('\\', '/').split('/')
+        if len(parts) != 2:
+            raise ValueError("图片路径不合法")
+        folder_name, image_name = parts
+        directory = _screenshot_directory(folder_name)
+        _screenshot_file(directory, image_name)
+        return send_from_directory(directory, image_name)
+    except ValueError as e:
+        return jsonify({"success": False, "msg": str(e)}), 400
+    except NotFound:
+        return jsonify({"success": False, "msg": "图片不存在"}), 404
 
-        # 添加路径打印
-        print(f"尝试访问的图片路径: {file_path}")  # 检查这个路径是否真实存在
-        
-        # 检查文件是否存在
-        if not os.path.exists(file_path) or not os.path.isfile(file_path):
-            return jsonify({"success": False, "msg": "图片不存在"}), 404
-        
-        # 根据文件扩展名设置正确的MIME类型
-        ext = os.path.splitext(filename)[1].lower()
-        mime_types = {
-            '.png': 'image/png',
-            '.jpg': 'image/jpeg',
-            '.jpeg': 'image/jpeg',
-            '.gif': 'image/gif',
-            '.bmp': 'image/bmp',
-            '.webp': 'image/webp'
-        }
-        mime_type = mime_types.get(ext, 'application/octet-stream')
-        
-        # 读取图片文件并返回
-        with open(file_path, 'rb') as f:
-            image_data = f.read()
-        
-        # 返回图片数据，设置正确的Content-Type
-        from flask import Response
-        return Response(image_data, mimetype=mime_type)
-    
-    except Exception as e:
-        print(f"获取图片失败: {str(e)}")
-        return jsonify({"success": False, "msg": f"服务器错误: {str(e)}"}), 500
 
-# 添加删除文件接口的CORS配置
 CORS(app, resources={r"/delete-files": {
     "origins": Config.CORS_ORIGINS,
     "methods": ["POST", "OPTIONS"],
@@ -302,52 +313,34 @@ CORS(app, resources={r"/delete-files": {
 @app.route('/delete-files', methods=['POST'])
 def delete_folder_contents():
     try:
-        data = request.get_json()
-        folder_path = data.get('folderPath')
-        
-        if not folder_path:
+        data = request.get_json(silent=True)
+        folder_path = data.get('folderPath') if isinstance(data, dict) else None
+        if not isinstance(folder_path, str) or not folder_path:
             return jsonify({"success": False, "msg": "缺少文件夹路径参数"}), 400
-        
-        #拼接实际路径
-        base_dir = os.path.dirname(os.path.abspath(__file__))
-        full_path = base_dir + folder_path
-        
-        print(f"尝试删除内容的文件夹路径: {full_path}")
-        
-        #安全校验：限制只能操作public目录下的文件夹
-        full_path = os.path.abspath(full_path)
-        base_dir_abs = os.path.abspath(base_dir)
-        
-        if not full_path.startswith(base_dir_abs):
-            return jsonify({"success": False, "msg": "路径不合法"}), 403
-        
-        #检查路径是否存在且是文件夹
-        if not os.path.exists(full_path):
-            return jsonify({"success": False, "msg": "文件夹不存在"}), 404
-        
-        if not os.path.isdir(full_path):
-            return jsonify({"success": False, "msg": "指定路径不是文件夹"}), 400
-        
-        #清空文件夹内容（保留文件夹本身）
-        #遍历文件夹内所有内容
-        for item in os.listdir(full_path):
-            item_path = os.path.join(full_path, item)
-            try:
-                #如果是文件或链接，直接删除
-                if os.path.isfile(item_path) or os.path.islink(item_path):
-                    os.unlink(item_path)
-                #如果是子文件夹，递归删除
-                elif os.path.isdir(item_path):
-                    shutil.rmtree(item_path)
-            except Exception as e:
-                print(f"删除{item_path}失败: {str(e)}")
-                return jsonify({"success": False, "msg": f"删除{item}时出错: {str(e)}"}), 500
-        
+
+        # Accept the existing /public/savepng request and its Windows equivalent.
+        normalized = folder_path.replace('\\', '/')
+        if normalized.startswith('/'):
+            normalized = normalized[1:]
+        parts = normalized.split('/')
+        if len(parts) != 2 or parts[0] != 'public':
+            raise ValueError("路径不合法")
+        directory = _screenshot_directory(parts[1])
+        if not os.path.isdir(directory):
+            return jsonify({"success": True, "msg": "文件夹内容已全部清空"})
+
+        for entry in os.scandir(directory):
+            if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                os.unlink(entry.path)
+            else:
+                shutil.rmtree(entry.path)
         return jsonify({"success": True, "msg": "文件夹内容已全部清空"})
-            
+    except ValueError as e:
+        return jsonify({"success": False, "msg": str(e)}), 403
     except Exception as e:
-        print(f"清空文件夹操作失败: {str(e)}")
-        return jsonify({"success": False, "msg": f"服务器错误: {str(e)}"}), 500
+        print(f"清空文件夹操作失败: {e}")
+        return jsonify({"success": False, "msg": "清空文件夹操作失败"}), 500
+
 
 CORS(app, resources={r"/get_modeListSelf_new": {
     "origins": Config.CORS_ORIGINS,
@@ -381,6 +374,8 @@ def detect_logic_pattern():
     start_date = data.get('start_date', '')
     end_date = data.get('end_date', '')
     ma_list = data.get('ma_list', [])
+    if not mode_index or not isinstance(stock_pool, list) or not stock_pool:
+        return jsonify({"success": False, "msg": "缺少模式或股票池"}), 400
     w_d = float(data.get('w_d', 0.5))
     w_w = float(data.get('w_w', 0.3))
     w_m = float(data.get('w_m', 0.2))
@@ -1235,10 +1230,7 @@ def train_yolo_endpoint():
             "analysis_mode": analysis_mode,
             "modeDescription": f"YOLO 检测模型，基于 {len(segments)} 个样本+数据增强训练"
         }
-        current_modes = read_json_data()
-        current_modes = [m for m in current_modes if m['name'] != mode_index]
-        current_modes.append(new_mode_entry)
-        write_json_data(current_modes)
+        register_model(new_mode_entry)
 
         print(f"✅ [YOLO训练完成] 模型: {model_path}, 正样本(含增强): {pos_count}, 负样本: {neg_count}")
         return jsonify({
@@ -1926,10 +1918,7 @@ def train_custom_model():
                 "modeDescription": f"基于 {len(segments)} 个用户勾选样本元学习微调而成"
             }
 
-            current_modes = read_json_data()
-            current_modes = [m for m in current_modes if m['name'] != model_name]
-            current_modes.append(new_mode_entry)
-            write_json_data(current_modes)
+            register_model(new_mode_entry)
             print(f"📝 模式索引已注册至 modeListSelf.json")
 
             print(f"✨ [训练任务圆满完成] 模式名称: {model_name}")
@@ -2372,11 +2361,14 @@ def extract_skeleton():
         return jsonify({"success": False, "msg": f"骨架提取算法报错: {str(e)}"}), 500
 @app.route('/save_brush_record', methods=['POST'])
 def save_brush_record():
-    data = request.get_json()
+    data = request.get_json(silent=True) or {}
+    if not data.get('timestamp') or not data.get('startDate') or not data.get('endDate'):
+        return jsonify({"success": False, "msg": "缺少时间戳或框选起止日期"}), 400
     ts = str(data.get('timestamp'))
 
     # 🌟【新增】：将 analysisMode 和提取好的片段数据(segmentData)存入记录
     record = {
+        'code': data.get('code'),
         'startDate': data.get('startDate'),
         'endDate': data.get('endDate'),
         'dynamicFeatures': data.get('dynamicFeatures'),
@@ -2385,18 +2377,10 @@ def save_brush_record():
         'custom_skeleton': data.get('custom_skeleton', []),
         'extracted_features': data.get('extracted_features', [])
     }
-    history = {}
-    if os.path.exists(BRUSH_HISTORY_FILE):
-        with open(BRUSH_HISTORY_FILE, 'r') as f:
-            try:
-                history = json.load(f)
-            except:
-                history = {}
-
-    history[ts] = record
-
-    with open(BRUSH_HISTORY_FILE, 'w') as f:
-        json.dump(history, f, indent=4)  # 加上 indent=4 让 JSON 可读
+    with STATE_LOCK:
+        history = read_state(BRUSH_HISTORY_FILE, {})
+        history[ts] = record
+        write_state(BRUSH_HISTORY_FILE, history)
 
     return jsonify({"success": True})
 
@@ -2428,34 +2412,28 @@ def get_brush_info():
     try:
         data = request.get_json()
         ts = str(data.get('timestamp'))
-        if os.path.exists(BRUSH_HISTORY_FILE):
-            with open(BRUSH_HISTORY_FILE, 'r') as f:
-                history = json.load(f)
-                if ts in history:
-                    return jsonify({"success": True, "info": history[ts]})
+        history = read_state(BRUSH_HISTORY_FILE, {})
+        if ts in history:
+            return jsonify({"success": True, "info": history[ts]})
         return jsonify({"success": False, "msg": "记录不存在"})
     except Exception as e:
         return jsonify({"success": False, "msg": str(e)}), 500
 @app.route('/update_brush_params', methods=['POST'])
 def update_brush_params():
-    data = request.get_json()
+    data = request.get_json(silent=True) or {}
+    if not data.get('timestamp'):
+        return jsonify({"success": False, "msg": "缺少记录时间戳"}), 400
     ts = str(data.get('timestamp'))
     new_vol = data.get('new_volatility')
-
-    # 读取现有的 brush_history.json
-    if os.path.exists('brush_history.json'):
-        with open('brush_history.json', 'r') as f:
-            history = json.load(f)
-
+    if type(new_vol) not in (int, float) or not np.isfinite(new_vol) or new_vol < 0:
+        return jsonify({"success": False, "msg": "波动幅度必须为有效的非负数字"}), 400
+    with STATE_LOCK:
+        history = read_state(BRUSH_HISTORY_FILE, {})
         if ts in history:
-            # 更新其中波动率特征的数值
-            for feat in history[ts].get('dynamicFeatures', []):
-                if '波动幅度' in feat['desc']:
+            for feat in history[ts].get('dynamicFeatures') or []:
+                if '波动幅度' in feat.get('desc', ''):
                     feat['value'] = new_vol
-
-            # 写回文件
-            with open('brush_history.json', 'w') as f:
-                json.dump(history, f)
+            write_state(BRUSH_HISTORY_FILE, history)
             return jsonify({"success": True})
 
     return jsonify({"success": False, "msg": "记录不存在"})
